@@ -122,7 +122,7 @@ How to read these numbers honestly:
 
 ## Design decisions worth reading
 
-- **Analytics must never break a redirect.** The Kafka producer is fire-and-forget and `max.block.ms=100`: with the broker down, `send()` gives up in 100 ms instead of stalling the request thread for the default 60 s. Failures are logged with the full payload (our audit trail) and swallowed.
+- **Analytics must never break a redirect.** The Kafka producer is fire-and-forget and `max.block.ms=100`: with the broker down, `send()` gives up in 100 ms instead of stalling the request thread for the default 60 s. Measured locally with the broker stopped: every redirect still answered `302`, in ~0.12 s instead of ~0.01 s, so the price of an outage is bounded by `max.block.ms` on each request. Failures are logged with the full payload (our audit trail) and swallowed.
 - **At-least-once + idempotent consumer, not "exactly once".** A duplicate `event_id` hits the `UNIQUE` constraint (`uk_click_events_event_id`) and is skipped; any *other* integrity violation is rethrown so it reaches the DLT instead of being hidden.
 - **Authorization lives in the query.** `WHERE code = :code AND owner_id = :ownerId` means a bug in a controller cannot leak another user's data. Non-owners get empty buckets (`200`), never `404`, to prevent code enumeration.
 - **Time buckets are half-open and UTC.** The window is `[start, end)`, only `SUCCESS` attempts count, and the maximum window is 7 days for hourly and 366 days for daily granularity, so a single query can't scan the whole table.
@@ -133,7 +133,7 @@ How to read these numbers honestly:
 
 ## How to run locally
 
-Requirements: Java 25, Docker (Compose v2).
+Requirements: Java 25, Docker (Compose v2). On Windows use Git Bash for the commands below.
 
 ```bash
 git clone https://github.com/Rangeldev73/linkpulse.git
@@ -165,23 +165,16 @@ SPRING_PROFILES_ACTIVE=local ./mvnw -pl analytics-service spring-boot:run
 | Prometheus | http://localhost:9090 |
 | Grafana (`admin` / `GRAFANA_ADMIN_PASSWORD`, default `admin`) | http://localhost:3000 |
 
+> **Port already in use?** If another PostgreSQL already listens on 5432 (common on developer machines), the `linkpulse-postgres` container never starts. Set `POSTGRES_PORT=5434` in `.env` and use the same port in `LINK_SERVICE_DB_URL`.
+
 > The services run on the host, not in Docker, so Prometheus scrapes them through `host.docker.internal`. Docker images for each service are built by CI (see below) but are not part of the Compose file yet.
 
 ### Try it
 
-There is no login endpoint on purpose (identity is out of scope); the services only *validate* tokens. Create a development token signed with your secret:
+There is no login endpoint on purpose (identity is out of scope); the services only *validate* tokens. `scripts/mk-token.sh` signs development tokens with the secret from your `.env` (run it with `source`, from the repository root):
 
 ```bash
-export TOKEN=$(python3 - <<'PY'
-import base64, hashlib, hmac, json, os, time
-secret = base64.b64decode(os.environ["LINK_SERVICE_JWT_SECRET_BASE64"])
-b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
-head = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-body = b64(json.dumps({"sub": "demo-user", "exp": int(time.time()) + 3600}).encode())
-sig = b64(hmac.new(secret, head + b"." + body, hashlib.sha256).digest())
-print((head + b"." + body + b"." + sig).decode())
-PY
-)
+source scripts/mk-token.sh   # defines $TOKEN (alice) and $STRANGER (bob)
 
 # 1. Create a short link
 curl -s -X POST http://localhost:8081/api/v1/links \
@@ -225,6 +218,7 @@ Requires Docker (Testcontainers starts PostgreSQL, Redis and Kafka). The suite c
 - **Shared-database debt.** `redirect-service` reads the link database directly (fastest path, simplest code) instead of calling `link-service` or consuming link events; this couples the two schemas.
 - **No pre-aggregation.** Statistics are computed from raw events. Heap fetches dominate the query; hourly/daily rollup tables are the documented next step.
 - **Fixed-window rate limit** allows a 2× burst at the window boundary.
+- **While Kafka is down, every redirect pays up to ~100 ms** (`max.block.ms`) and the click events of that period are lost by design (they are only logged).
 - **Single-node Kafka** (replication factor 1) — fine for a local setup, not for production.
 - **Device/referrer breakdowns** are collected in events but not aggregated by the statistics API.
 - **`/actuator/prometheus` is unauthenticated** for convenience; in production it belongs on a separate management port or network.
