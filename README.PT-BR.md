@@ -122,7 +122,7 @@ Como ler esses números com honestidade:
 
 ## Decisões de design que vale a pena ler
 
-- **O analytics nunca pode quebrar um redirect.** O produtor Kafka é fire-and-forget com `max.block.ms=100`: com o broker fora, o `send()` desiste em 100 ms em vez de travar a thread da requisição pelos 60 s padrão. Falhas são logadas com o payload completo (nossa trilha de auditoria) e engolidas.
+- **O analytics nunca pode quebrar um redirect.** O produtor Kafka é fire-and-forget com `max.block.ms=100`: com o broker fora, o `send()` desiste em 100 ms em vez de travar a thread da requisição pelos 60 s padrão. Medido localmente com o broker parado: todo redirect continuou respondendo `302`, em ~0,12 s em vez de ~0,01 s, então o preço de uma queda é limitado pelo `max.block.ms` em cada requisição. Falhas são logadas com o payload completo (nossa trilha de auditoria) e engolidas.
 - **At-least-once + consumidor idempotente, não "exactly once".** Um `event_id` duplicado bate na constraint `UNIQUE` (`uk_click_events_event_id`) e é ignorado; qualquer *outra* violação de integridade é relançada para chegar na DLT em vez de ser escondida.
 - **A autorização mora na query.** `WHERE code = :code AND owner_id = :ownerId` significa que um bug num controller não consegue vazar dados de outro usuário. Quem não é dono recebe buckets vazios (`200`), nunca `404`, para evitar enumeração de códigos.
 - **Os buckets de tempo são semiabertos e em UTC.** A janela é `[start, end)`, só tentativas `SUCCESS` contam, e a janela máxima é 7 dias para granularidade por hora e 366 dias por dia, então uma única query não varre a tabela inteira.
@@ -133,7 +133,7 @@ Como ler esses números com honestidade:
 
 ## Como rodar localmente
 
-Requisitos: Java 25, Docker (Compose v2).
+Requisitos: Java 25, Docker (Compose v2). No Windows, use o Git Bash para os comandos abaixo.
 
 ```bash
 git clone https://github.com/Rangeldev73/linkpulse.git
@@ -165,23 +165,16 @@ SPRING_PROFILES_ACTIVE=local ./mvnw -pl analytics-service spring-boot:run
 | Prometheus | http://localhost:9090 |
 | Grafana (`admin` / `GRAFANA_ADMIN_PASSWORD`, padrão `admin`) | http://localhost:3000 |
 
+> **Porta em uso?** Se outro PostgreSQL já escuta na 5432 (comum em máquinas de desenvolvimento), o container `linkpulse-postgres` nunca sobe. Defina `POSTGRES_PORT=5434` no `.env` e use a mesma porta na `LINK_SERVICE_DB_URL`.
+
 > Os serviços rodam no host, não no Docker, então o Prometheus os acessa via `host.docker.internal`. As imagens Docker de cada serviço são construídas pelo CI (veja abaixo), mas ainda não fazem parte do arquivo Compose.
 
 ### Testando
 
-Não existe endpoint de login de propósito (identidade está fora do escopo); os serviços só *validam* tokens. Crie um token de desenvolvimento assinado com o seu segredo:
+Não existe endpoint de login de propósito (identidade está fora do escopo); os serviços só *validam* tokens. O `scripts/mk-token.sh` assina tokens de desenvolvimento com o segredo do seu `.env` (rode com `source`, a partir da raiz do repositório):
 
 ```bash
-export TOKEN=$(python3 - <<'PY'
-import base64, hashlib, hmac, json, os, time
-secret = base64.b64decode(os.environ["LINK_SERVICE_JWT_SECRET_BASE64"])
-b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
-head = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-body = b64(json.dumps({"sub": "demo-user", "exp": int(time.time()) + 3600}).encode())
-sig = b64(hmac.new(secret, head + b"." + body, hashlib.sha256).digest())
-print((head + b"." + body + b"." + sig).decode())
-PY
-)
+source scripts/mk-token.sh   # defines $TOKEN (alice) and $STRANGER (bob)
 
 # 1. Cria um link curto
 curl -s -X POST http://localhost:8081/api/v1/links \
@@ -225,6 +218,7 @@ O `.github/workflows/ci.yml` tem dois jobs: **test** (build Maven completo com T
 - **Débito de banco compartilhado.** O `redirect-service` lê o banco de links diretamente (caminho mais rápido, código mais simples) em vez de chamar o `link-service` ou consumir eventos de link; isso acopla os dois schemas.
 - **Sem pré-agregação.** As estatísticas são calculadas a partir dos eventos brutos. Os heap fetches dominam a query; tabelas de rollup por hora/dia são o próximo passo documentado.
 - **O rate limit de janela fixa** permite um burst de 2× na virada da janela.
+- **Enquanto o Kafka está fora, todo redirect paga até ~100 ms** (`max.block.ms`) e os eventos de clique desse período se perdem por design (só ficam no log).
 - **Kafka de nó único** (replication factor 1) — ok para ambiente local, não para produção.
 - **Quebras por dispositivo/referrer** são coletadas nos eventos, mas não agregadas pela API de estatísticas.
 - **`/actuator/prometheus` não tem autenticação** por conveniência; em produção ele pertence a uma porta ou rede de gerenciamento separada.
